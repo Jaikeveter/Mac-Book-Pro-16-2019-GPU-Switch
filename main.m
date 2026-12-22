@@ -163,6 +163,7 @@ enum {
     GPUController *_gpu;
     NSMutableArray<NSDictionary *> *_rules;
     GPUMode _defaultMode;
+    GPUMode _globalMode;
     GPUMode _desiredMode;
     GPUMode _appliedMode;
     BOOL _hasApplied;
@@ -179,6 +180,10 @@ enum {
     NSPopUpButton *_defaultPopup;
     NSStatusItem *_statusItem;
     NSMenuItem *_menuStatusItem;
+    NSMenuItem *_globalAutoItem;
+    NSMenuItem *_globalIntelItem;
+    NSMenuItem *_globalRadeonItem;
+    NSMenuItem *_autostartItem;
 }
 
 - (instancetype)init {
@@ -188,6 +193,7 @@ enum {
         _rules = [NSMutableArray array];
         _blockers = @[];
         _defaultMode = GPUModeAuto;
+        _globalMode = GPUModeAuto;
         _desiredMode = GPUModeAuto;
         _externalDisplay = NO;
         _isSwitching = NO;
@@ -244,12 +250,20 @@ enum {
         NSInteger v = [storedDefault integerValue];
         _defaultMode = (v == GPUModeDiscrete) ? GPUModeDiscrete : GPUModeAuto;
     }
+    id storedGlobal = [defaults objectForKey:@"globalMode"];
+    if ([storedGlobal isKindOfClass:[NSNumber class]]) {
+        NSInteger v = [storedGlobal integerValue];
+        if (v == GPUModeAuto || v == GPUModeIntegrated || v == GPUModeDiscrete) {
+            _globalMode = (GPUMode)v;
+        }
+    }
 }
 
 - (void)saveRules {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setObject:[_rules copy] forKey:@"rules"];
     [defaults setObject:@(_defaultMode) forKey:@"defaultMode"];
+    [defaults setObject:@(_globalMode) forKey:@"globalMode"];
     [defaults synchronize];
 }
 
@@ -311,6 +325,29 @@ enum {
     NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Открыть GPU Switch" action:@selector(showWindowAction:) keyEquivalent:@""];
     openItem.target = self;
     [menu addItem:openItem];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *gpuItem = [[NSMenuItem alloc] initWithTitle:@"Видеокарта" action:nil keyEquivalent:@""];
+    NSMenu *gpuMenu = [[NSMenu alloc] initWithTitle:@"Видеокарта"];
+    NSArray<NSString *> *globalTitles = @[@"Авто (по правилам)", @"Intel (встроенная)", @"Radeon (дискретная)"];
+    NSMutableArray<NSMenuItem *> *globalItems = [NSMutableArray array];
+    for (NSUInteger i = 0; i < globalTitles.count; i++) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:globalTitles[i] action:@selector(selectGlobalMode:) keyEquivalent:@""];
+        item.tag = (NSInteger)i;
+        item.target = self;
+        [gpuMenu addItem:item];
+        [globalItems addObject:item];
+    }
+    _globalAutoItem = globalItems[0];
+    _globalIntelItem = globalItems[1];
+    _globalRadeonItem = globalItems[2];
+    gpuItem.submenu = gpuMenu;
+    [menu addItem:gpuItem];
+
+    _autostartItem = [[NSMenuItem alloc] initWithTitle:@"Запускать при входе" action:@selector(toggleAutostart:) keyEquivalent:@""];
+    _autostartItem.target = self;
+    [menu addItem:_autostartItem];
+
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Выход" action:@selector(terminate:) keyEquivalent:@"q"];
     [menu addItem:quitItem];
@@ -414,8 +451,7 @@ enum {
     [root addArrangedSubview:hint];
     [hint.widthAnchor constraintEqualToAnchor:root.widthAnchor].active = YES;
 
-    [_window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    // Окно создаётся скрытым: автозапуск не должен открывать его при входе.
 }
 
 - (void)showWindowAction:(id)sender {
@@ -516,6 +552,73 @@ enum {
     [self tick];
 }
 
+- (void)selectGlobalMode:(NSMenuItem *)sender {
+    NSInteger tag = sender.tag;
+    if (tag < GPUModeAuto || tag > GPUModeDiscrete) return;
+    _globalMode = (GPUMode)tag;
+    [self saveRules];
+    [self tick];
+}
+
+#pragma mark Autostart
+
+- (NSString *)autostartPlistPath {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents/local.gpuswitch.plist"];
+}
+
+- (BOOL)autostartEnabled {
+    return [[NSFileManager defaultManager] fileExistsAtPath:[self autostartPlistPath]];
+}
+
+- (BOOL)setAutostartEnabled:(BOOL)enabled {
+    NSString *path = [self autostartPlistPath];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *error = nil;
+    if (!enabled) {
+        if (![fm fileExistsAtPath:path]) return YES;
+        if (![fm removeItemAtPath:path error:&error]) {
+            NSLog(@"GPU Switch: не удалось удалить %@: %@", path, error);
+            return NO;
+        }
+        return YES;
+    }
+    NSString *executable = [[NSBundle mainBundle] executablePath];
+    if (!executable || ![fm fileExistsAtPath:executable]) return NO;
+    if (![fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+       withIntermediateDirectories:YES attributes:nil error:&error]) {
+        NSLog(@"GPU Switch: не удалось создать каталог LaunchAgents: %@", error);
+        return NO;
+    }
+    NSDictionary *plist = @{
+        @"Label": @"local.gpuswitch",
+        @"ProgramArguments": @[executable],
+        @"RunAtLoad": @YES,
+        @"ProcessType": @"Interactive",
+        @"LimitLoadToSessionType": @"Aqua"
+    };
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:plist
+                                                              format:NSPropertyListXMLFormat_v1_0
+                                                             options:0
+                                                               error:&error];
+    if (!data) {
+        NSLog(@"GPU Switch: не удалось собрать LaunchAgent: %@", error);
+        return NO;
+    }
+    if (![data writeToFile:path options:NSDataWritingAtomic error:&error]) {
+        NSLog(@"GPU Switch: не удалось записать %@: %@", path, error);
+        return NO;
+    }
+    return YES;
+}
+
+- (void)toggleAutostart:(id)sender {
+    BOOL want = ![self autostartEnabled];
+    if (![self setAutostartEnabled:want]) {
+        NSLog(@"GPU Switch: не удалось изменить автозапуск");
+    }
+    [self updateUI];
+}
+
 - (void)addApp:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = YES;
@@ -572,14 +675,18 @@ enum {
 - (void)tick {
     if (_isSwitching) { [self updateUI]; return; }
 
-    NSArray<NSNumber *> *explicitModes = [self runningRuleModes];
     GPUMode desired;
-    if ([explicitModes containsObject:@(GPUModeDiscrete)]) {
-        desired = GPUModeDiscrete;
-    } else if (explicitModes.count > 0) {
-        desired = GPUModeAuto;
+    if (_globalMode != GPUModeAuto) {
+        desired = _globalMode;
     } else {
-        desired = (_defaultMode == GPUModeDiscrete) ? GPUModeDiscrete : GPUModeAuto;
+        NSArray<NSNumber *> *explicitModes = [self runningRuleModes];
+        if ([explicitModes containsObject:@(GPUModeDiscrete)]) {
+            desired = GPUModeDiscrete;
+        } else if (explicitModes.count > 0) {
+            desired = GPUModeAuto;
+        } else {
+            desired = (_defaultMode == GPUModeDiscrete) ? GPUModeDiscrete : GPUModeAuto;
+        }
     }
     _desiredMode = desired;
 
@@ -625,11 +732,30 @@ enum {
     BOOL haveActive = [_gpu getActiveIntegrated:&activeIntegrated];
     NSString *activeText = haveActive ? (activeIntegrated ? @"Intel (встроенная)" : @"Radeon (дискретная)") : @"неизвестно";
 
-    NSString *modeText = (_desiredMode == GPUModeDiscrete) ? @"Radeon принудительно" : @"Авто";
+    NSString *modeText;
+    NSString *shortMode;
+    if (_globalMode == GPUModeDiscrete) {
+        modeText = @"Radeon (глобально)";
+        shortMode = @"Radeon";
+    } else if (_globalMode == GPUModeIntegrated) {
+        modeText = @"Intel (глобально)";
+        shortMode = @"Intel";
+    } else if (_desiredMode == GPUModeDiscrete) {
+        modeText = @"Radeon (правило приложения)";
+        shortMode = @"Radeon (правило)";
+    } else {
+        modeText = @"Авто";
+        shortMode = @"Авто";
+    }
     NSMutableString *line = [NSMutableString stringWithFormat:@"Сейчас: %@ · режим: %@", activeText, modeText];
     if (_isSwitching) [line appendString:@" · переключаю…"];
     _statusLabel.stringValue = line;
-    _menuStatusItem.title = [NSString stringWithFormat:@"Сейчас: %@", activeText];
+    _menuStatusItem.title = [NSString stringWithFormat:@"Сейчас: %@ · %@", activeText, shortMode];
+
+    _globalAutoItem.state = (_globalMode == GPUModeAuto) ? NSControlStateValueOn : NSControlStateValueOff;
+    _globalIntelItem.state = (_globalMode == GPUModeIntegrated) ? NSControlStateValueOn : NSControlStateValueOff;
+    _globalRadeonItem.state = (_globalMode == GPUModeDiscrete) ? NSControlStateValueOn : NSControlStateValueOff;
+    _autostartItem.state = [self autostartEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
 
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableArray<NSString *> *restartNames = [NSMutableArray array];
@@ -644,7 +770,11 @@ enum {
     }
 
     if (_desiredMode == GPUModeDiscrete) {
-        _blockerLabel.stringValue = @"Дискретная Radeon включена принудительно: запущено приложение с правилом Radeon.";
+        if (_globalMode == GPUModeDiscrete) {
+            _blockerLabel.stringValue = @"Radeon включена глобально (меню «Видеокарта → Radeon»).";
+        } else {
+            _blockerLabel.stringValue = @"Дискретная Radeon включена: запущено приложение с правилом Radeon.";
+        }
         _blockerLabel.hidden = NO;
         _restartButton.hidden = YES;
     } else if (restartNames.count > 0) {
