@@ -175,6 +175,8 @@ enum {
     NSMutableDictionary<NSString *, NSDate *> *_lastIntegratedRelaunch;
     NSMutableSet<NSNumber *> *_failedAutoRelaunchPIDs;
     BOOL _launchingDirect;
+    BOOL _qtOpenGLAlways;
+    BOOL _qtGlobalOpenGLActive;
 
     NSWindow *_window;
     NSTableView *_tableView;
@@ -189,6 +191,7 @@ enum {
     NSMenuItem *_globalIntelItem;
     NSMenuItem *_globalRadeonItem;
     NSMenuItem *_autostartItem;
+    NSMenuItem *_qtOpenGLItem;
 }
 
 - (instancetype)init {
@@ -216,6 +219,8 @@ enum {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self loadRules];
     [self seedRules];
+    _qtOpenGLAlways = [[NSUserDefaults standardUserDefaults] boolForKey:@"qtOpenGLAlways"];
+    [self syncQtOpenGLEnvironment];
     [self buildStatusItem];
     [self buildWindow];
 
@@ -238,6 +243,7 @@ enum {
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [_timer invalidate];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [self restoreQtOpenGLEnvironmentIfNeeded];
 }
 
 - (void)appChanged:(NSNotification *)notification {
@@ -387,6 +393,10 @@ enum {
     _autostartItem = [[NSMenuItem alloc] initWithTitle:@"Запускать при входе" action:@selector(toggleAutostart:) keyEquivalent:@""];
     _autostartItem.target = self;
     [menu addItem:_autostartItem];
+    _qtOpenGLItem = [[NSMenuItem alloc] initWithTitle:@"Qt-приложения: всегда OpenGL" action:@selector(toggleQtOpenGL:) keyEquivalent:@""];
+    _qtOpenGLItem.target = self;
+    _qtOpenGLItem.toolTip = @"Глобально задаёт QSG_RHI_BACKEND=opengl для новых GUI-приложений: правила Intel срабатывают сразу, без перезапуска, но настройка затрагивает все Qt-приложения.";
+    [menu addItem:_qtOpenGLItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Выход" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -659,6 +669,81 @@ enum {
     [self updateUI];
 }
 
+- (NSString *)launchctlGetenv:(NSString *)name {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+    task.arguments = @[@"getenv", name];
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = [NSPipe pipe];
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) return nil;
+    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus != 0) return nil;
+    NSString *value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    value = [value stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    return value.length > 0 ? value : nil;
+}
+
+- (void)launchctlRun:(NSArray<NSString *> *)arguments {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+    task.arguments = arguments;
+    task.standardOutput = [NSPipe pipe];
+    task.standardError = [NSPipe pipe];
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) {
+        NSLog(@"GPU Switch: launchctl %@ не запустился: %@", arguments, error);
+        return;
+    }
+    [task waitUntilExit];
+    if (task.terminationStatus != 0) {
+        NSLog(@"GPU Switch: launchctl %@ завершился с кодом %d", arguments, task.terminationStatus);
+    }
+}
+
+- (void)restoreQtOpenGLEnvironmentIfNeeded {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (![defaults boolForKey:@"qtOpenGLModified"]) return;
+    NSString *original = [defaults stringForKey:@"qtOpenGLOriginal"];
+    if (original.length > 0) {
+        [self launchctlRun:@[@"setenv", @"QSG_RHI_BACKEND", original]];
+    } else {
+        [self launchctlRun:@[@"unsetenv", @"QSG_RHI_BACKEND"]];
+    }
+    [defaults removeObjectForKey:@"qtOpenGLModified"];
+    [defaults removeObjectForKey:@"qtOpenGLOriginal"];
+}
+
+- (void)syncQtOpenGLEnvironment {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *current = [self launchctlGetenv:@"QSG_RHI_BACKEND"];
+    if (_qtOpenGLAlways) {
+        if (![current isEqualToString:@"opengl"]) {
+            if (![defaults boolForKey:@"qtOpenGLModified"]) {
+                [defaults setBool:YES forKey:@"qtOpenGLModified"];
+                [defaults setObject:(current ?: @"") forKey:@"qtOpenGLOriginal"];
+            }
+            [self launchctlRun:@[@"setenv", @"QSG_RHI_BACKEND", @"opengl"]];
+        }
+    } else {
+        [self restoreQtOpenGLEnvironmentIfNeeded];
+    }
+    NSString *now = [self launchctlGetenv:@"QSG_RHI_BACKEND"];
+    _qtGlobalOpenGLActive = [now isEqualToString:@"opengl"];
+}
+
+- (void)toggleQtOpenGL:(id)sender {
+    _qtOpenGLAlways = !_qtOpenGLAlways;
+    [[NSUserDefaults standardUserDefaults] setBool:_qtOpenGLAlways forKey:@"qtOpenGLAlways"];
+    [self syncQtOpenGLEnvironment];
+    [self updateUI];
+    if (_qtGlobalOpenGLActive) {
+        [self adoptBlockingIntegratedApps];
+    }
+}
+
 - (void)addApp:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = YES;
@@ -803,6 +888,7 @@ enum {
     _globalIntelItem.state = (_globalMode == GPUModeIntegrated) ? NSControlStateValueOn : NSControlStateValueOff;
     _globalRadeonItem.state = (_globalMode == GPUModeDiscrete) ? NSControlStateValueOn : NSControlStateValueOff;
     _autostartItem.state = [self autostartEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    _qtOpenGLItem.state = _qtOpenGLAlways ? NSControlStateValueOn : NSControlStateValueOff;
 
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableArray<NSString *> *restartNames = [NSMutableArray array];
@@ -919,7 +1005,7 @@ enum {
 }
 
 - (void)autoRelaunchForAppIfNeeded:(NSRunningApplication *)app force:(BOOL)force {
-    if (app.terminated || _globalMode == GPUModeDiscrete) return;
+    if (app.terminated || _globalMode == GPUModeDiscrete || _qtGlobalOpenGLActive) return;
     NSDictionary *rule = [self integratedRuleForApp:app];
     if (!rule) return;
     NSString *key = [self autoRelaunchKeyForRule:rule];
