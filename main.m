@@ -179,6 +179,10 @@ enum {
     NSButton *_restartButton;
     NSPopUpButton *_defaultPopup;
     NSStatusItem *_statusItem;
+    NSImage *_statusIntelIcon;
+    NSImage *_statusRadeonIcon;
+    NSImage *_statusUnknownIcon;
+    NSInteger _statusIconState;
     NSMenuItem *_menuStatusItem;
     NSMenuItem *_globalAutoItem;
     NSMenuItem *_globalIntelItem;
@@ -198,6 +202,7 @@ enum {
         _externalDisplay = NO;
         _isSwitching = NO;
         _hasApplied = NO;
+        _statusIconState = -1;
     }
     return self;
 }
@@ -306,12 +311,58 @@ enum {
 
 #pragma mark UI
 
+- (NSImage *)tintedStatusIconNamed:(NSString *)symbolName color:(NSColor *)color {
+    NSImage *symbol = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:@"GPU Switch"];
+    if (!symbol) return nil;
+    NSImageSymbolConfiguration *configuration =
+        [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightMedium];
+    NSImage *configured = [symbol imageWithSymbolConfiguration:configuration];
+    if (configured) symbol = configured;
+    NSSize size = symbol.size;
+    if (size.width <= 0 || size.height <= 0) size = NSMakeSize(18, 18);
+
+    NSImage *image = [[NSImage alloc] initWithSize:size];
+    [image lockFocus];
+    [symbol drawInRect:NSMakeRect(0, 0, size.width, size.height)
+              fromRect:NSZeroRect
+             operation:NSCompositingOperationSourceOver
+              fraction:1.0];
+    [color set];
+    NSRectFillUsingOperation(NSMakeRect(0, 0, size.width, size.height), NSCompositingOperationSourceAtop);
+    [image unlockFocus];
+    image.template = NO;
+    return image;
+}
+
+- (NSImage *)statusIconForIntegrated:(BOOL)isIntegrated haveActive:(BOOL)haveActive {
+    if (!haveActive) {
+        if (!_statusUnknownIcon) {
+            _statusUnknownIcon = [NSImage imageWithSystemSymbolName:@"memorychip" accessibilityDescription:@"GPU Switch"];
+            _statusUnknownIcon.template = YES;
+        }
+        return _statusUnknownIcon;
+    }
+    if (isIntegrated) {
+        if (!_statusIntelIcon) {
+            NSColor *blue = [NSColor colorWithSRGBRed:0.13 green:0.55 blue:1.0 alpha:1.0];
+            _statusIntelIcon = [self tintedStatusIconNamed:@"memorychip" color:blue];
+        }
+        return _statusIntelIcon;
+    }
+    if (!_statusRadeonIcon) {
+        NSColor *red = [NSColor colorWithSRGBRed:1.0 green:0.27 blue:0.23 alpha:1.0];
+        _statusRadeonIcon = [self tintedStatusIconNamed:@"memorychip" color:red];
+    }
+    return _statusRadeonIcon;
+}
+
 - (void)buildStatusItem {
     _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
     NSImage *image = [NSImage imageWithSystemSymbolName:@"memorychip" accessibilityDescription:@"GPU Switch"];
     if (image) {
         image.template = YES;
         _statusItem.button.image = image;
+        _statusIconState = 0;
     } else {
         _statusItem.button.title = @"GPU";
     }
@@ -731,6 +782,14 @@ enum {
     BOOL activeIntegrated = NO;
     BOOL haveActive = [_gpu getActiveIntegrated:&activeIntegrated];
     NSString *activeText = haveActive ? (activeIntegrated ? @"Intel (встроенная)" : @"Radeon (дискретная)") : @"неизвестно";
+
+    NSInteger iconState = haveActive ? (activeIntegrated ? 1 : 2) : 0;
+    if (iconState != _statusIconState) {
+        _statusIconState = iconState;
+        NSImage *icon = [self statusIconForIntegrated:activeIntegrated haveActive:haveActive];
+        if (icon) _statusItem.button.image = icon;
+    }
+    _statusItem.button.toolTip = [NSString stringWithFormat:@"GPU Switch · активно: %@", activeText];
 
     NSString *modeText;
     NSString *shortMode;
