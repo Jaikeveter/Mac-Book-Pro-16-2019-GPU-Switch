@@ -814,7 +814,8 @@ int main(int argc, char *argv[]) {
         NSApplication *app = [NSApplication sharedApplication];
         AppDelegate *delegate = [[AppDelegate alloc] init];
         app.delegate = delegate;
-        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // Меню-бар приложение: без иконки в Dock и без Cmd+Tab
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [app run];
     }
     return 0;
