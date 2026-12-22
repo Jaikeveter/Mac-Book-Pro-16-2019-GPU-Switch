@@ -171,6 +171,10 @@ enum {
     BOOL _externalDisplay;
     NSArray<NSNumber *> *_blockers;
     NSTimer *_timer;
+    NSMutableSet<NSNumber *> *_selfLaunchedPIDs;
+    NSMutableDictionary<NSString *, NSDate *> *_lastIntegratedRelaunch;
+    NSMutableSet<NSNumber *> *_failedAutoRelaunchPIDs;
+    BOOL _launchingDirect;
 
     NSWindow *_window;
     NSTableView *_tableView;
@@ -200,6 +204,9 @@ enum {
         _isSwitching = NO;
         _hasApplied = NO;
         _statusTitleState = -1;
+        _selfLaunchedPIDs = [NSMutableSet set];
+        _lastIntegratedRelaunch = [NSMutableDictionary dictionary];
+        _failedAutoRelaunchPIDs = [NSMutableSet set];
     }
     return self;
 }
@@ -213,12 +220,17 @@ enum {
     [self buildWindow];
 
     NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [nc addObserver:self selector:@selector(appChanged:) name:NSWorkspaceWillLaunchApplicationNotification object:nil];
     [nc addObserver:self selector:@selector(appChanged:) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
     [nc addObserver:self selector:@selector(appChanged:) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
 
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.75 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
     [self tick];
+    // Приложения с правилом Intel, уже держащие Radeon, переводим на встроенную автоматически.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self adoptBlockingIntegratedApps];
+    });
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return NO; }
@@ -229,7 +241,33 @@ enum {
 }
 
 - (void)appChanged:(NSNotification *)notification {
-    dispatch_async(dispatch_get_main_queue(), ^{ [self tick]; });
+    NSRunningApplication *app = notification.userInfo[NSWorkspaceApplicationKey];
+    BOOL isWillLaunch = [notification.name isEqualToString:NSWorkspaceWillLaunchApplicationNotification];
+    BOOL isLaunch = [notification.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification];
+    BOOL isTerminate = [notification.name isEqualToString:NSWorkspaceDidTerminateApplicationNotification];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (app) {
+            NSNumber *pid = @(app.processIdentifier);
+            if (isTerminate) {
+                [self->_selfLaunchedPIDs removeObject:pid];
+                [self->_failedAutoRelaunchPIDs removeObject:pid];
+            } else if (isWillLaunch) {
+                if (!self->_launchingDirect
+                    && ![self->_selfLaunchedPIDs containsObject:pid]
+                    && self->_globalMode != GPUModeDiscrete) {
+                    NSDictionary *rule = [self integratedRuleForApp:app];
+                    if (rule) [self autoRelaunchForAppIfNeeded:app force:YES];
+                }
+            } else if (isLaunch) {
+                if ([self->_selfLaunchedPIDs containsObject:pid]) {
+                    [self->_selfLaunchedPIDs removeObject:pid];
+                } else if (self->_globalMode != GPUModeDiscrete) {
+                    [self autoRelaunchForAppIfNeeded:app force:NO];
+                }
+            }
+        }
+        [self tick];
+    });
 }
 
 #pragma mark Persistence
@@ -447,7 +485,7 @@ enum {
     addButton.bezelStyle = NSBezelStyleRounded;
     [root addArrangedSubview:addButton];
 
-    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Radeon — принудительно включает дискретную видеокарту, пока запущено приложение с этим правилом. Intel — запускает приложение с обходом на OpenGL и может перезапустить его на встроенной, если оно уже держит Radeon (проверено на Max). Авто — macOS решает сама. Правило применяется сразу при нажатии «Запустить»."];
+    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Radeon — принудительно включает дискретную видеокарту, пока запущено приложение с этим правилом. Intel — запускает приложение с обходом на OpenGL и автоматически перезапускает его на встроенной, даже если приложение открыли не из GPU Switch; если оно уже держит Radeon — тоже перезапустит (проверено на Max). Авто — macOS решает сама. Правило применяется сразу при нажатии «Запустить»."];
     hint.font = [NSFont systemFontOfSize:11];
     hint.textColor = [NSColor secondaryLabelColor];
     [root addArrangedSubview:hint];
@@ -866,6 +904,106 @@ enum {
     });
 }
 
+- (NSDictionary *)integratedRuleForApp:(NSRunningApplication *)app {
+    for (NSDictionary *rule in _rules) {
+        if ([rule[@"mode"] integerValue] == GPUModeIntegrated && [self rule:rule matchesApp:app]) return rule;
+    }
+    return nil;
+}
+
+- (NSString *)autoRelaunchKeyForRule:(NSDictionary *)rule {
+    NSString *key = rule[@"bundleID"];
+    if (key.length == 0) key = rule[@"path"];
+    if (key.length == 0) key = rule[@"name"];
+    return key;
+}
+
+- (void)autoRelaunchForAppIfNeeded:(NSRunningApplication *)app force:(BOOL)force {
+    if (app.terminated || _globalMode == GPUModeDiscrete) return;
+    NSDictionary *rule = [self integratedRuleForApp:app];
+    if (!rule) return;
+    NSString *key = [self autoRelaunchKeyForRule:rule];
+    NSDate *now = [NSDate date];
+    NSDate *last = key ? _lastIntegratedRelaunch[key] : nil;
+    if (last && [now timeIntervalSinceDate:last] < 2.0) return;
+    if (_isSwitching) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self autoRelaunchForAppIfNeeded:app force:force];
+        });
+        return;
+    }
+    if (key) _lastIntegratedRelaunch[key] = now;
+    [self relaunchAppForIntegratedRule:app rule:rule force:force];
+}
+
+- (void)relaunchAppForIntegratedRule:(NSRunningApplication *)app rule:(NSDictionary *)rule force:(BOOL)force {
+    if (_isSwitching || app.terminated) return;
+    BOOL discreteRuleRunning = [[self runningRuleModes] containsObject:@(GPUModeDiscrete)];
+    NSString *key = [self autoRelaunchKeyForRule:rule];
+    _isSwitching = YES;
+    [self updateUI];
+    if (force) {
+        // Свежий запуск из Dock/Spotlight: приложение ещё не успело ничего сделать,
+        // поэтому закрываем его жёстко и сразу запускаем с обходом на Intel.
+        [app forceTerminate];
+    } else {
+        [app terminate];
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (int i = 0; i < 50; i++) {
+            usleep(200000);
+            if (app.terminated) break;
+        }
+        BOOL terminated = app.terminated;
+        if (terminated && !discreteRuleRunning) [self->_gpu setMode:GPUModeAuto];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (terminated) {
+                [self launchDirectWithIntegratedEnv:rule];
+                if (!discreteRuleRunning) {
+                    self->_appliedMode = GPUModeAuto;
+                    self->_hasApplied = YES;
+                }
+            } else {
+                NSLog(@"GPU Switch: %@ не закрылось — автоперезапуск отменён", rule[@"name"] ?: rule[@"path"]);
+                if (force) {
+                    if (key) self->_lastIntegratedRelaunch[key] = nil;
+                } else {
+                    [self->_failedAutoRelaunchPIDs addObject:@(app.processIdentifier)];
+                }
+            }
+            self->_isSwitching = NO;
+            [self tick];
+            if (terminated) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [self adoptBlockingIntegratedApps];
+                });
+            }
+        });
+    });
+}
+
+- (void)adoptBlockingIntegratedApps {
+    if (_globalMode == GPUModeDiscrete) return;
+    if (_isSwitching) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self adoptBlockingIntegratedApps];
+        });
+        return;
+    }
+    pid_t myPID = getpid();
+    for (NSNumber *pidNumber in _blockers) {
+        if (pidNumber.intValue == myPID) continue;
+        if ([_selfLaunchedPIDs containsObject:pidNumber]) continue;
+        if ([_failedAutoRelaunchPIDs containsObject:pidNumber]) continue;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pidNumber.intValue];
+        if (!app || app.terminated) continue;
+        NSDictionary *rule = [self integratedRuleForApp:app];
+        if (!rule) continue;
+        [self relaunchAppForIntegratedRule:app rule:rule force:NO];
+        return;
+    }
+}
+
 - (BOOL)launchDirectWithIntegratedEnv:(NSDictionary *)rule {
     NSString *path = rule[@"path"];
     if (!path) return NO;
@@ -881,10 +1019,14 @@ enum {
     task.currentDirectoryURL = bundle.bundleURL;
 
     NSError *error = nil;
+    _launchingDirect = YES;
     BOOL ok = [task launchAndReturnError:&error];
+    _launchingDirect = NO;
     if (!ok) {
         NSLog(@"GPU Switch: не удалось запустить %@: %@", path, error);
     } else {
+        // Помечаем PID, чтобы собственное событие запуска не вызвало автоперезапуск по кругу.
+        [_selfLaunchedPIDs addObject:@(task.processIdentifier)];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
             [task waitUntilExit];
         });
