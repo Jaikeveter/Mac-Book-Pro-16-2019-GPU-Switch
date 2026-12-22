@@ -334,6 +334,28 @@ enum {
     return image;
 }
 
+- (NSImage *)tintedLogoNamed:(NSString *)name color:(NSColor *)color height:(CGFloat)height {
+    NSURL *url = [[NSBundle mainBundle] URLForResource:name withExtension:@"svg"];
+    if (!url) return nil;
+    NSImage *logo = [[NSImage alloc] initWithContentsOfURL:url];
+    if (!logo) return nil;
+    NSSize natural = logo.size;
+    if (natural.width <= 0 || natural.height <= 0) return nil;
+
+    NSSize size = NSMakeSize(round(height * natural.width / natural.height), height);
+    NSImage *image = [[NSImage alloc] initWithSize:size];
+    [image lockFocus];
+    [logo drawInRect:NSMakeRect(0, 0, size.width, size.height)
+            fromRect:NSZeroRect
+           operation:NSCompositingOperationSourceOver
+            fraction:1.0];
+    [color set];
+    NSRectFillUsingOperation(NSMakeRect(0, 0, size.width, size.height), NSCompositingOperationSourceAtop);
+    [image unlockFocus];
+    image.template = NO;
+    return image;
+}
+
 - (NSImage *)statusIconForIntegrated:(BOOL)isIntegrated haveActive:(BOOL)haveActive {
     if (!haveActive) {
         if (!_statusUnknownIcon) {
@@ -345,19 +367,21 @@ enum {
     if (isIntegrated) {
         if (!_statusIntelIcon) {
             NSColor *blue = [NSColor colorWithSRGBRed:0.13 green:0.55 blue:1.0 alpha:1.0];
-            _statusIntelIcon = [self tintedStatusIconNamed:@"memorychip" color:blue];
+            _statusIntelIcon = [self tintedLogoNamed:@"intel" color:blue height:12.0];
+            if (!_statusIntelIcon) _statusIntelIcon = [self tintedStatusIconNamed:@"memorychip" color:blue];
         }
         return _statusIntelIcon;
     }
     if (!_statusRadeonIcon) {
         NSColor *red = [NSColor colorWithSRGBRed:1.0 green:0.27 blue:0.23 alpha:1.0];
-        _statusRadeonIcon = [self tintedStatusIconNamed:@"memorychip" color:red];
+        _statusRadeonIcon = [self tintedLogoNamed:@"amd" color:red height:9.0];
+        if (!_statusRadeonIcon) _statusRadeonIcon = [self tintedStatusIconNamed:@"memorychip" color:red];
     }
     return _statusRadeonIcon;
 }
 
 - (void)buildStatusItem {
-    _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
+    _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSImage *image = [NSImage imageWithSystemSymbolName:@"memorychip" accessibilityDescription:@"GPU Switch"];
     if (image) {
         image.template = YES;
